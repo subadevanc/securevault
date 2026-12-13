@@ -1,0 +1,4 @@
+# Local database and secrets
+*.sqlite3
+.env
+__pycache__/
