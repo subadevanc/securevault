@@ -62,7 +62,10 @@
   </form>
 
   <div>
-    <a href="{% url 'reset_resend_otp' %}" class="auth-link"><i class="fas fa-redo me-1"></i>Resend OTP</a>
+    <form method="post" action="{% url 'reset_resend_otp' %}" style="display:inline;">
+      {% csrf_token %}
+      <button type="submit" class="auth-link" style="background:none;border:none;padding:0;cursor:pointer;"><i class="fas fa-redo me-1"></i>Resend OTP</button>
+    </form>
     &nbsp;·&nbsp;
     <a href="{% url 'forgot_password' %}" class="auth-link"><i class="fas fa-arrow-left me-1"></i>Start over</a>
   </div>

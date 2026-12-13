@@ -1,25 +1,34 @@
 from pathlib import Path
 import os
 
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# ── Secrets — override via environment variables in production ──
-SECRET_KEY = os.environ.get(
-    'DJANGO_SECRET_KEY',
-    ''
-)
+# ── Debug & hosts ──
+# Off unless you opt in. Never run with DEBUG on in production.
+DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
 
-# VAULT_KEY: set VAULT_KEY env var in production (base64 Fernet key)
-_vault_key_str = os.environ.get('VAULT_KEY', '')
-VAULT_KEY = _vault_key_str.encode() if isinstance(_vault_key_str, str) else _vault_key_str
+# ── Secrets: always from the environment ──
+# In DEBUG a throwaway SECRET_KEY is generated per run, so local dev needs no setup.
+# Outside DEBUG the app refuses to start without real values.
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
+if not SECRET_KEY:
+    if DEBUG:
+        from django.core.management.utils import get_random_secret_key
+        SECRET_KEY = get_random_secret_key()
+    else:
+        raise ImproperlyConfigured('Set DJANGO_SECRET_KEY (see README).')
 
-# ── Debug & Hosts ──
-DEBUG = os.environ.get('DJANGO_DEBUG', 'True') == 'True'
+# Fernet key that encrypts vault entries. It must stay the same between runs,
+# or saved entries can't be decrypted. Generate one with:
+#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+VAULT_KEY = os.environ.get('VAULT_KEY', '').encode()
+if not VAULT_KEY:
+    raise ImproperlyConfigured('Set VAULT_KEY (see README).')
 
 _allowed = os.environ.get('DJANGO_ALLOWED_HOSTS', '')
-ALLOWED_HOSTS = [h.strip() for h in _allowed.split(',') if h.strip()] if _allowed else (
-    ['*'] if DEBUG else ['localhost', '127.0.0.1']
-)
+ALLOWED_HOSTS = [h.strip() for h in _allowed.split(',') if h.strip()] or ['localhost', '127.0.0.1']
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -86,17 +95,19 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = 'dashboard'
 
-# ── Email Settings (override via env vars in production) ──
-_email_user = os.environ.get('EMAIL_HOST_USER', '')
-_email_pass = os.environ.get('EMAIL_HOST_PASSWORD', '')
-
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
-EMAIL_HOST_USER = _email_user
-EMAIL_HOST_PASSWORD = _email_pass
-DEFAULT_FROM_EMAIL = _email_user
+# ── Email (OTP delivery) ──
+# With no SMTP credentials set, emails are printed to the console instead of sent.
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
+    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+    EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
+    EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+    EMAIL_USE_TLS = True
+    DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+else:
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+    DEFAULT_FROM_EMAIL = 'securevault@localhost'
 
 # ── Login Lockout ──
 MAX_LOGIN_ATTEMPTS = 5
@@ -104,3 +115,25 @@ LOCKOUT_DURATION_MINUTES = 15
 
 # ── OTP Attempt Limiting ──
 MAX_OTP_ATTEMPTS = 5
+
+# ── OTP resend limits (forgot-password flow) ──
+OTP_RESEND_COOLDOWN_SECONDS = 60
+MAX_OTP_RESENDS = 3
+
+# ── Session and cookie hardening ──
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+SESSION_COOKIE_AGE = 30 * 60
+X_FRAME_OPTIONS = 'DENY'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+
+if not DEBUG:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = os.environ.get('DJANGO_SECURE_SSL_REDIRECT', 'True') == 'True'
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+

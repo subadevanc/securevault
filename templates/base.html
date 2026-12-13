@@ -89,8 +89,10 @@
     /* TOASTS */
     function showToast(msg,type='info'){
       const icons={success:'check-circle',error:'exclamation-triangle',warning:'exclamation-circle',info:'info-circle'};
-      const t=document.createElement('div');t.className='sv-toast '+type;
-      t.innerHTML=`<i class="fas fa-${icons[type]||'info-circle'}"></i><span>${msg}</span>`;
+      const t=document.createElement('div');t.className='sv-toast '+(icons[type]?type:'info');
+      const ic=document.createElement('i');ic.className='fas fa-'+(icons[type]||'info-circle');
+      const sp=document.createElement('span');sp.textContent=msg;  // textContent: entry titles are user input
+      t.append(ic,sp);
       document.getElementById('toastStack').appendChild(t);
       setTimeout(()=>{t.style.transition='opacity .4s';t.style.opacity='0';setTimeout(()=>t.remove(),400);},4500);
     }

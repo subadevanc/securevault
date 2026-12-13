@@ -7,6 +7,8 @@ from django.core.mail import send_mail
 from django.conf import settings
 from django.utils import timezone
 from datetime import timedelta
+import secrets
+import time
 
 from .models import MasterPassword, PasswordEntry, LoginAttempt, PasswordResetToken
 from .utils import (hash_master, verify_master, encrypt_password,
@@ -20,6 +22,10 @@ from .utils import (hash_master, verify_master, encrypt_password,
 def get_login_attempt(username):
     obj, _ = LoginAttempt.objects.get_or_create(username=username)
     return obj
+
+def _clean_category(value, default='other'):
+    valid = {c for c, _ in PasswordEntry.CATEGORY_CHOICES}
+    return value if value in valid else default
 
 def record_failed_login(username):
     obj = get_login_attempt(username)
@@ -162,22 +168,23 @@ def forgot_password_view(request):
             messages.error(request, 'Please enter your email address.')
             return render(request, 'forgot_password.html')
 
-        try:
-            user = User.objects.get(email=email)
+        # Same response whether or not the email exists, so the form can't be
+        # used to find out which emails have accounts.
+        user = User.objects.filter(email__iexact=email).first()
+        request.session['reset_user_id'] = user.id if user else 0
+        request.session['reset_email'] = email
+        request.session['reset_otp_attempts'] = 0
+        request.session['reset_resends'] = 0
+        request.session['reset_last_sent'] = time.time()
+        if user:
             otp = generate_otp()
             PasswordResetToken.objects.update_or_create(
                 user=user,
                 defaults={'token': otp, 'verified': False}
             )
             send_otp_email(user, otp, purpose='reset')
-            request.session['reset_user_id'] = user.id
-            request.session['reset_otp_attempts'] = 0
-            messages.info(request, f'OTP sent to your email. Check your inbox.')
-            return redirect('reset_verify_otp')
-        except User.DoesNotExist:
-            # Don't reveal whether email exists — same message either way
-            messages.info(request, 'If that email is registered, an OTP has been sent.')
-            return render(request, 'forgot_password.html')
+        messages.info(request, 'If that email is registered, an OTP has been sent.')
+        return redirect('reset_verify_otp')
 
     return render(request, 'forgot_password.html')
 
@@ -186,14 +193,10 @@ def forgot_password_view(request):
 #  FORGOT PASSWORD — Step 2: Verify OTP
 # ══════════════════════════════════════════
 def reset_verify_otp_view(request):
-    user_id = request.session.get('reset_user_id')
-    if not user_id:
+    if 'reset_user_id' not in request.session:
         return redirect('forgot_password')
-
-    try:
-        user = User.objects.get(id=user_id)
-    except User.DoesNotExist:
-        return redirect('forgot_password')
+    user = User.objects.filter(id=request.session['reset_user_id']).first()
+    email_hint = request.session.get('reset_email', '')
 
     if request.method == 'POST':
         entered = request.POST.get('otp', '').strip()
@@ -202,33 +205,35 @@ def reset_verify_otp_view(request):
         max_attempts = getattr(settings, 'MAX_OTP_ATTEMPTS', 5)
         if otp_attempts >= max_attempts:
             messages.error(request, 'Too many incorrect attempts. Please start again.')
-            request.session.pop('reset_user_id', None)
-            request.session.pop('reset_otp_attempts', None)
+            _clear_reset_session(request)
             return redirect('forgot_password')
 
-        try:
-            token_obj = PasswordResetToken.objects.get(user=user)
-        except PasswordResetToken.DoesNotExist:
-            messages.error(request, 'No OTP found. Please start again.')
-            return redirect('forgot_password')
+        token_obj = PasswordResetToken.objects.filter(user=user).first() if user else None
 
-        if token_obj.is_expired():
+        if token_obj and token_obj.is_expired():
             messages.error(request, 'OTP has expired. Please request a new one.')
-            request.session.pop('reset_user_id', None)
+            _clear_reset_session(request)
             return redirect('forgot_password')
 
-        if token_obj.token == entered:
+        # Constant-time comparison; an unknown email can never match.
+        if token_obj and secrets.compare_digest(token_obj.token, entered):
             token_obj.verified = True
             token_obj.save()
             request.session.pop('reset_otp_attempts', None)
             messages.success(request, 'OTP verified! Now set your new password.')
             return redirect('reset_new_password')
-        else:
-            request.session['reset_otp_attempts'] = otp_attempts + 1
-            remaining = max_attempts - request.session['reset_otp_attempts']
-            messages.error(request, f'Incorrect OTP. {remaining} attempt(s) remaining.')
 
-    return render(request, 'reset_verify_otp.html', {'email_hint': user.email})
+        request.session['reset_otp_attempts'] = otp_attempts + 1
+        remaining = max_attempts - request.session['reset_otp_attempts']
+        messages.error(request, f'Incorrect OTP. {remaining} attempt(s) remaining.')
+
+    return render(request, 'reset_verify_otp.html', {'email_hint': email_hint})
+
+
+def _clear_reset_session(request):
+    for key in ('reset_user_id', 'reset_email', 'reset_otp_attempts',
+                'reset_resends', 'reset_last_sent'):
+        request.session.pop(key, None)
 
 
 # ══════════════════════════════════════════
@@ -236,7 +241,7 @@ def reset_verify_otp_view(request):
 # ══════════════════════════════════════════
 def reset_new_password_view(request):
     user_id = request.session.get('reset_user_id')
-    if not user_id:
+    if not user_id:  # missing, or 0 for an unknown email
         return redirect('forgot_password')
 
     try:
@@ -264,7 +269,7 @@ def reset_new_password_view(request):
         user.set_password(new_pw)
         user.save()
         token_obj.delete()
-        request.session.pop('reset_user_id', None)
+        _clear_reset_session(request)
         messages.success(request, 'Password reset successfully! Please sign in.')
         return redirect('login')
 
@@ -275,20 +280,32 @@ def reset_new_password_view(request):
 #  FORGOT PASSWORD — Resend OTP
 # ══════════════════════════════════════════
 def reset_resend_otp_view(request):
-    user_id = request.session.get('reset_user_id')
-    if not user_id:
+    if 'reset_user_id' not in request.session:
         return redirect('forgot_password')
-    try:
-        user = User.objects.get(id=user_id)
+    if request.method != 'POST':
+        return redirect('reset_verify_otp')
+
+    resends = request.session.get('reset_resends', 0)
+    wait = settings.OTP_RESEND_COOLDOWN_SECONDS - (time.time() - request.session.get('reset_last_sent', 0))
+    if resends >= settings.MAX_OTP_RESENDS:
+        messages.error(request, 'Too many resend requests. Please start again later.')
+        _clear_reset_session(request)
+        return redirect('forgot_password')
+    if wait > 0:
+        messages.error(request, f'Please wait {int(wait) + 1} seconds before asking for a new OTP.')
+        return redirect('reset_verify_otp')
+
+    request.session['reset_resends'] = resends + 1
+    request.session['reset_last_sent'] = time.time()
+    request.session['reset_otp_attempts'] = 0
+    user = User.objects.filter(id=request.session['reset_user_id']).first()
+    if user:
         otp = generate_otp()
         PasswordResetToken.objects.update_or_create(
             user=user, defaults={'token': otp, 'verified': False}
         )
-        request.session['reset_otp_attempts'] = 0
         send_otp_email(user, otp, purpose='reset')
-        messages.success(request, 'New OTP sent!')
-    except User.DoesNotExist:
-        pass
+    messages.success(request, 'If that email is registered, a new OTP has been sent.')
     return redirect('reset_verify_otp')
 
 
@@ -332,7 +349,7 @@ def add_password(request):
             username = request.POST.get('username', '').strip(),
             email    = request.POST.get('email', ''),
             password = encrypt_password(password_val),
-            category = request.POST.get('category', 'other'),
+            category = _clean_category(request.POST.get('category')),
         )
         messages.success(request, f'✅ "{title}" saved to your vault.')
         return redirect('view')
@@ -393,7 +410,7 @@ def edit_password(request, entry_id):
         entry.title    = request.POST.get('title', entry.title).strip()
         entry.username = request.POST.get('username', entry.username).strip()
         entry.email    = request.POST.get('email', entry.email)
-        entry.category = request.POST.get('category', entry.category)
+        entry.category = _clean_category(request.POST.get('category'), entry.category)
         new_pw = request.POST.get('password', '').strip()
         if new_pw:
             entry.password = encrypt_password(new_pw)
